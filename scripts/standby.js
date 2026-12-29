@@ -182,24 +182,40 @@ class Standby {
     this.previous = message
   }
 
-  suspend (reason) {
+  diagnose (issue) {
+    // Let a single failed check recover before reporting it on the next heartbeat.
+    const transient = issue === 'TRACKER' || issue === 'UPLOAD' || issue === 'NO_READINGS'
+    this.issue = !transient || issue === this.lastIssue ? issue : null
+    this.lastIssue = issue
+  }
+
+  suspend (reason, issue) {
     this.db.exec('DELETE FROM roster')
     this.cache = null
     this.activated = false
     this.servers = []
+    this.diagnose(issue)
     this.state(reason)
   }
 
   async api (batch, timeout = 1600) {
     try {
+      const headers = { ...this.headers }
+      if (batch) {
+        headers['Content-Type'] = 'application/json'
+      } else {
+        headers['X-Probe-Time'] = String(this.now())
+        if (this.issue) headers['X-Probe-Issue'] = this.issue
+      }
       const response = await this.request(this.endpoint, {
         method: batch ? 'POST' : 'GET',
-        headers: batch ? { ...this.headers, 'Content-Type': 'application/json' } : this.headers,
+        headers,
         body: batch ? JSON.stringify(batch) : undefined,
         cache: 'no-store',
         redirect: 'error',
         signal: AbortSignal.timeout(timeout)
       })
+      if (batch?.stopped) return await response.body?.cancel()
       if (response.status === 200) return await response.json()
       if (response.status === 401 || response.status === 403) {
         this.revoked = true
@@ -273,7 +289,7 @@ class Standby {
       const rounds = this.pending.all().map(row => this.decode(row))
       if (!rounds.length) break
       const reply = await this.api({ rounds, pending }, Math.min(5000, remaining))
-      if (reply?.ok !== true) break
+      if (reply?.ok !== true) return null
       this.confirm.run(this.now(), JSON.stringify(rounds.map(row => row.at)))
       pending -= rounds.length
     }
@@ -282,20 +298,21 @@ class Standby {
 
   async check () {
     const deadline = this.now() + interval - 1000
-    const status = this.now() >= this.resume ? await this.api() : null
+    const checking = this.now() >= this.resume
+    const status = checking ? await this.api() : null
     if (this.stopped || this.revoked) return
     const online = Array.isArray(status?.servers) && Number.isSafeInteger(status.now) &&
       (status.last === null || Number.isSafeInteger(status.last))
     if (online) {
       if (Math.abs(status.now - this.now()) > 10000) {
-        return this.suspend('Clock mismatch over 10s. Synchronize the host clock.')
+        return this.suspend('Clock mismatch over 10s. Synchronize the host clock.', 'CLOCK')
       }
       // A receiver restored from backup may have lost its latest acknowledgements.
       if (status.acceptedThrough === null || Number.isSafeInteger(status.acceptedThrough)) {
         this.replay.run(status.acceptedThrough ?? 0)
       }
       const active = select(this.local, status.servers)
-      if (!active.length) return this.suspend('No authorized servers in the local roster')
+      if (!active.length) return this.suspend('No authorized servers in the local roster', 'NO_TARGETS')
       const body = JSON.stringify(active)
       if (this.cache !== body) {
         this.remember.run(this.endpoint, body)
@@ -306,28 +323,37 @@ class Standby {
         this.activated = true
         this.log('Standby activated for ' + active.length + '/' + this.local.length + ' local servers')
       }
-    }
+    } else if (checking) this.diagnose('TRACKER')
     if (!this.servers.length) {
       if (!this.resume) this.state('Waiting for initial tracker validation')
       return
     }
     const count = await this.sample()
     if (this.stopped) return
-    const queued = !online || await this.upload(deadline)
-    if (this.revoked) return
+    const pending = online ? await this.upload(deadline) : null
+    if (this.revoked || this.stopped) return
+    if (online) this.diagnose(pending === null ? 'UPLOAD' : !count ? 'NO_READINGS' : null)
     if (!count) this.state('No valid readings')
-    else this.state(queued ? 'Recording locally; upload pending' : 'Recording and uploading every 30s')
+    else this.state(pending === 0 ? 'Recording and uploading every 30s' : 'Recording locally; upload pending')
   }
 
   tick () {
     if (this.stopped || this.revoked) return
-    this.running ??= this.check().finally(() => { this.running = null })
+    this.running ??= this.check().catch(error => {
+      if (error.code?.startsWith('ERR_SQLITE') || error instanceof SyntaxError) this.diagnose('STORAGE')
+      throw error
+    }).finally(() => { this.running = null })
     return this.running
   }
 
   async stop () {
     this.stopped = true
-    try { await this.running } finally { this.db.close() }
+    try {
+      await this.running
+      if (this.activated && !this.revoked && this.now() >= this.resume) {
+        await this.api({ stopped: true }, 1200)
+      }
+    } finally { this.db.close() }
   }
 }
 

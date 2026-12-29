@@ -348,6 +348,67 @@ test('clock drift blocks both measurement and upload until a new valid check', a
   assert.ok(rounds()[0].confirmed)
 })
 
+test('heartbeats carry the local clock and only the active pause code', async t => {
+  const { state, run, calls } = fixture(t)
+  state.get = at => online(at + 10001)
+  await run()
+  state.get = at => online(at, [])
+  await run()
+  state.get = online
+  await run()
+  await run()
+  const beats = calls.filter(call => call.method === 'GET')
+  assert.deepEqual(beats.map(call => call.headers['X-Probe-Time']), [0, 1, 2, 3].map(i => String(now + i * 30000)))
+  assert.deepEqual(beats.map(call => call.headers['X-Probe-Issue']), [undefined, 'CLOCK', 'NO_TARGETS', undefined])
+  for (const call of calls.filter(call => call.method === 'POST')) {
+    assert.ok(!('X-Probe-Time' in call.headers) && !('X-Probe-Issue' in call.headers))
+  }
+})
+
+test('repeated failures are reported without extra requests or error details and clear after recovery', async t => {
+  for (const [phase, issue] of [['get', 'TRACKER'], ['post', 'UPLOAD'], ['read', 'NO_READINGS']]) {
+    const { state, run, calls, rounds } = fixture(t)
+    const healthy = state[phase]
+    state[phase] = () => { throw new Error('private data') }
+    await run()
+    await run()
+    state[phase] = healthy
+    state.read = server => server.ip === 'a.test' ? 0 : null
+    await run()
+    await run()
+    const beats = calls.filter(call => call.method === 'GET')
+    assert.deepEqual(beats.map(call => call.headers['X-Probe-Issue']), [undefined, undefined, issue, undefined])
+    assert.equal(calls.length, phase === 'post' ? 8 : 6)
+    assert.ok(rounds().every(row => row.confirmed))
+  }
+})
+
+test('a failed local write can be diagnosed on the next heartbeat without writing to disk', async t => {
+  const { probe, state, run, calls } = fixture(t)
+  await run()
+  probe.db.exec('PRAGMA query_only=ON')
+  await assert.rejects(run(), { code: 'ERR_SQLITE_ERROR' })
+  state.at += 30000
+  probe.db.exec('PRAGMA query_only=OFF')
+  await run()
+  await run()
+  const beats = calls.filter(call => call.method === 'GET')
+  assert.deepEqual(beats.map(call => call.headers['X-Probe-Issue']), [undefined, undefined, 'STORAGE', undefined])
+})
+
+test('stopping respects activation, revoked keys and retry delays', async t => {
+  for (const status of [502, 403, 429]) {
+    const { probe, run, state, calls } = fixture(t)
+    if (status !== 502) await run()
+    state.get = () => new Response(null, { status, headers: { 'Retry-After': '90' } })
+    await run()
+    const before = calls.length
+    await probe.stop()
+    assert.equal(calls.length, before)
+    assert.equal(probe.db.isOpen, false)
+  }
+})
+
 test('shutdown finishes one non-overlapping round and restart uses the last matching roster', async t => {
   const directory = mkdtempSync(path.join(tmpdir(), 'standby-test-'))
   const file = path.join(directory, 'standby.sqlite')
@@ -362,10 +423,14 @@ test('shutdown finishes one non-overlapping round and restart uses the last matc
   const task = first.probe.tick()
   assert.equal(first.probe.tick(), task)
   await started.promise
+  first.state.post = () => { throw new Error('offline') }
   const stop = first.probe.stop()
   reading.resolve(72)
   await stop
-  assert.equal(first.calls.length, 1)
+  assert.equal(first.calls.length, 2)
+  assert.equal(first.calls[1].method, 'POST')
+  assert.equal(first.calls[1].headers.Authorization, 'Bearer ' + key)
+  assert.deepEqual(JSON.parse(first.calls[1].body), { stopped: true })
   const second = fixture(t, { file })
   second.state.get = offline
   second.state.at += 30000

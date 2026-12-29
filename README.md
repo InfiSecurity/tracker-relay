@@ -38,6 +38,8 @@ After review, run `bash dist/install.sh` from a terminal. Paste your one-time co
 
 Each round records the start time, server addresses and reported player counts. A missing reply stays missing. The relay sends these readings and the queue length over HTTPS. It discards player names, descriptions and icons.
 
+The regular check-in includes the machine's time and, if needed, a short status code for the tracker admin. The relay reports clock drift, an empty target list, local storage errors and repeated failures to read or upload. On a clean shutdown it tries to send one stop notice. System logs stay on the machine.
+
 The service keeps confirmed readings in `standby.sqlite` in the history directory so they can be replayed after a restore. The archive grows over time. With 126 servers returning 10 KiB each, budget roughly 112 GB of incoming payload and 40 MiB of new history per 30 days, before network overhead.
 
 ## Manage the service

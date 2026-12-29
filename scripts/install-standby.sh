@@ -332,7 +332,7 @@ configure preview
   stage 2 'Alcance de la sonda'
   row Destinos "$(wc -l < targets)"
   row Frecuencia '2 rondas por minuto'
-  row Datos 'Recuentos de jugadores enviados al tracker'
+  row Datos 'Recuentos, hora de la máquina y estado de la sonda. No se envían logs.'
   row Archivo "$state"
   if (( EUID == 0 )); then
     row Servicio 'De sistema, sin privilegios. Arranca al encender la máquina.'
