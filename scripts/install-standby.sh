@@ -34,20 +34,23 @@ unit=$service.service
 for file in scripts/standby.js lib/java-status.js; do
   [[ -f $file && ! -L $file ]] || die "Falta $file en el paquete."
 done
-for tool in systemctl curl flock stat sha256sum tar gzip; do
+for tool in systemctl curl flock stat sha256sum tar gzip getent; do
   command -v "$tool" >/dev/null || die "Falta $tool en este equipo."
 done
 [[ -d /run/systemd/system ]] || die 'Se requiere un sistema Linux con systemd.'
 
 if (( EUID == 0 )); then
-  # Keep the system unit and its data when renewing an older installation.
   app=/opt/$service
   config=/etc/$service
   state=/var/lib/$service
   unitDir=/etc/systemd/system
   ctl=(systemctl)
-  [[ -d $app/scripts && -d $app/lib && -f $config/probe-id && -f $unitDir/$unit ]] ||
-    die 'Instala la sonda desde tu cuenta de usuario, sin sudo. Root solo puede renovar una sonda antigua.'
+  command -v install >/dev/null || die 'Falta install en este equipo.'
+  if [[ -e /opt || -L /opt ]]; then
+    [[ -d /opt && ! -L /opt && -O /opt ]] || die 'Directorio /opt no válido.'
+    mode=$(stat -c %a /opt)
+    (( (8#$mode & 8#22) == 0 && (8#$mode & 1) )) || die 'El servicio necesita acceder a /opt sin que otras cuentas puedan modificarlo.'
+  fi
 else
   [[ ! -d /opt/$service || ! -d /etc/$service ]] ||
     die 'Existe una sonda de sistema. Para renovarla, usa su cuenta de administrador y su mismo identificador.'
@@ -59,11 +62,14 @@ else
   unitDir=$HOME/.config/systemd/user
   ctl=(systemctl --user)
 fi
-"${ctl[@]}" show -p Version >/dev/null 2>&1 ||
-  die 'No hay una sesión de systemd disponible. Abre una sesión normal y vuelve a intentarlo.'
+version=$("${ctl[@]}" show -p Version --value 2>/dev/null) ||
+  die 'No hay una sesión de systemd disponible. Conéctate por SSH con tu usuario o con root.'
+if (( EUID == 0 )); then
+  [[ $version =~ ^([0-9]+) && ${BASH_REMATCH[1]} -ge 247 ]] || die 'La instalación de sistema requiere systemd 247 o posterior.'
+fi
 
 for dir in "$app" "$config" "$unitDir"; do
-  if (( EUID != 0 )) && [[ ! -e $dir && ! -L $dir ]]; then continue; fi
+  if [[ ! -e $dir && ! -L $dir ]]; then continue; fi
   [[ ! -L $dir && -d $dir && -O $dir && -w $dir ]] || die 'Directorio de instalación no válido.'
   mode=$(stat -c %a "$dir")
   (( (8#$mode & 8#22) == 0 )) || die 'Otra cuenta puede modificar el directorio de instalación.'
@@ -75,7 +81,18 @@ done
 if [[ ! -f $config/probe-id && ( -e $config/probe.env || -e $state/standby.sqlite || -e $unitDir/$unit ) ]]; then
   die 'Hay una sonda sin identidad verificable. Se conserva sin cambios.'
 fi
-if (( EUID != 0 )); then
+if (( EUID == 0 )); then
+  if [[ -f $config/probe-id ]]; then
+    [[ -d $app/scripts && -d $app/lib && -f $unitDir/$unit ]] ||
+      die 'La instalación de sistema está incompleta. Se conserva sin cambios.'
+  else
+    [[ ! -e $state && ! -L $state && ! -e /var/lib/private/$service && ! -e $app/node ]] ||
+      die 'Ya existe una instalación sin identificar. Se conserva sin cambios.'
+    if getent passwd "$service" >/dev/null || getent group "$service" >/dev/null; then
+      die 'Ya existe una cuenta o un grupo con el nombre de la sonda.'
+    fi
+  fi
+else
   [[ ! -L $state ]] || die 'El directorio de la cola no puede ser un enlace.'
   [[ ! -e $state || ( -O $state && -w $state && $(stat -c %a "$state") == 700 ) ]] || die 'La cola debe ser privada.'
 fi
@@ -119,19 +136,46 @@ fi
 env -i PATH="$PATH" "$node" --check scripts/standby.js
 env -i PATH="$PATH" "$node" --check lib/java-status.js
 
-if (( EUID != 0 )); then
-  cat > "$unit" <<'UNIT'
+write_unit() {
+  cat <<'UNIT'
 [Unit]
 Description=Minecraft Collaboration standby probe
 
 [Service]
 Type=exec
-WorkingDirectory=%h/.local/share/mccollab-standby
 Environment=TRACKER_ORIGIN=https://tracker.mccollab.org
 Environment=UV_THREADPOOL_SIZE=4
-Environment=PROBE_DATA_DIR=%h/.local/share/mccollab-standby/data
 UnsetEnvironment=TRACKER_PROBE_KEY NODE_OPTIONS NODE_PATH
+UNIT
+  if (( EUID != 0 )); then
+    cat <<'UNIT'
+WorkingDirectory=%h/.local/share/mccollab-standby
+Environment=PROBE_DATA_DIR=%h/.local/share/mccollab-standby/data
 ExecStart=%h/.local/share/mccollab-standby/node --permission --allow-fs-read=%h/.local/share/mccollab-standby --allow-fs-write=%h/.local/share/mccollab-standby/data --env-file=./probe.env scripts/standby.js
+UNIT
+  else
+    cat <<'UNIT'
+DynamicUser=yes
+User=mccollab-standby
+WorkingDirectory=/opt/mccollab-standby
+StateDirectory=mccollab-standby
+StateDirectoryMode=0700
+LoadCredential=probe.env:/etc/mccollab-standby/probe.env
+Environment=PROBE_DATA_DIR=/var/lib/mccollab-standby
+ExecStart=/opt/mccollab-standby/node --permission --allow-fs-read=/opt/mccollab-standby --allow-fs-read=/var/lib/mccollab-standby --allow-fs-write=/var/lib/mccollab-standby --allow-fs-read=${CREDENTIALS_DIRECTORY}/probe.env --env-file=${CREDENTIALS_DIRECTORY}/probe.env scripts/standby.js
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+UNIT
+  fi
+  cat <<'UNIT'
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30
@@ -150,9 +194,10 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 
 [Install]
-WantedBy=default.target
 UNIT
-fi
+  if (( EUID == 0 )); then echo 'WantedBy=multi-user.target'; else echo 'WantedBy=default.target'; fi
+}
+write_unit > "$unit"
 
 cat > configure.cjs <<'NODE'
 const fs = require('node:fs')
@@ -161,9 +206,9 @@ const { isIP } = require('node:net')
 const { publicIP } = require('./scripts/standby.js')
 const { randomUUID } = require('node:crypto')
 const [, , app, config, unit, action] = process.argv
-const legacy = process.getuid() === 0
+const system = process.getuid() === 0
 const identity = join(config, 'probe-id')
-const regular = legacy ? 0o644 : 0o600
+const regular = system ? 0o644 : 0o600
 
 function fields (object, keys) {
   return object && typeof object === 'object' && !Array.isArray(object) &&
@@ -217,7 +262,7 @@ function configure () {
   if (current) {
     if (!current.isFile() || current.uid !== process.getuid() || (current.mode & 0o077) ||
         current.size !== 33 || fs.readFileSync(identity, 'utf8') !== id + '\n') throw mismatch
-  } else if (legacy) throw mismatch
+  }
 
   if (action === 'preview') {
     const options = { flag: 'wx', mode: 0o600 }
@@ -233,15 +278,17 @@ function configure () {
   if (!current) fs.writeFileSync(identity, id + '\n', { flag: 'wx', mode: 0o600, flush: true })
   for (const dir of ['scripts', 'lib']) {
     const dest = join(app, dir)
-    if (!legacy && !fs.existsSync(dest)) fs.mkdirSync(dest, { mode: 0o700 })
+    if (!fs.existsSync(dest)) fs.mkdirSync(dest, { mode: 0o700 })
     const info = fs.lstatSync(dest)
     if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o022)) throw new Error()
+    if (system && !current) fs.chmodSync(dest, 0o755)
   }
   const binary = join(app, 'node')
-  if (process.execPath !== binary) replace(binary, legacy ? 0o755 : 0o700, null, process.execPath)
+  if (process.execPath !== binary) replace(binary, system ? 0o755 : 0o700, null, process.execPath)
   for (const file of ['scripts/standby.js', 'lib/java-status.js']) replace(join(app, file), regular, null, file)
   replace(join(app, 'servers.json'), regular, JSON.stringify(servers) + '\n')
-  if (!legacy) replace(unit, 0o600, null, 'mccollab-standby.service')
+  // Preserve the existing system unit and its state directory on renewal.
+  if (!system || !current) replace(unit, regular, null, 'mccollab-standby.service')
   replace(join(config, 'probe.env'), 0o600, 'TRACKER_PROBE_KEY=' + credential + '\n')
 }
 
@@ -287,6 +334,13 @@ configure preview
   row Frecuencia '2 rondas por minuto'
   row Datos 'Recuentos de jugadores enviados al tracker'
   row Archivo "$state"
+  if (( EUID == 0 )); then
+    row Servicio 'De sistema, sin privilegios. Arranca al encender la máquina.'
+    row Programa "$app"
+    row Clave "$config/probe.env"
+  else
+    row Servicio 'De usuario'
+  fi
 
   printf '\n       %s\n' 'El histórico local se conserva sin caducidad, incluso al parar la sonda.'
   printf '       %s\n' 'El tracker y los destinos verán tu IP pública.' \
@@ -312,7 +366,14 @@ configure preview
 } </dev/tty >/dev/tty
 
 stage 3 'Activación'
-if (( EUID != 0 )); then mkdir -p -- "$app" "$unitDir" "$state"; fi
+if (( EUID == 0 )); then
+  if [[ ! -f previous-header ]]; then
+    install -d -m 0755 "$app"
+    install -d -m 0700 "$config"
+  fi
+else
+  mkdir -p -- "$app" "$unitDir" "$state"
+fi
 exec 9<"$app"
 flock -n 9 || die 'Ya hay una instalación en curso.'
 if [[ -f $config/probe-id && ! -f previous-header ]]; then die 'Se ha instalado otra sonda en este equipo. Vuelve a comprobar su identidad.'; fi
@@ -320,11 +381,14 @@ post enrollment.json -H @claim-header || die 'No se pudo canjear el código. Com
 unset token
 configure claim || die 'Solicita una invitación nueva antes de volver a intentarlo.'
 
-if (( EUID != 0 )); then
-  systemctl --user daemon-reload
-  systemctl --user --quiet enable "$unit"
+if (( EUID != 0 )) || [[ ! -f previous-header ]]; then
+  "${ctl[@]}" daemon-reload
+  "${ctl[@]}" --quiet enable "$unit"
 fi
 "${ctl[@]}" restart "$unit"
+sleep 1
+"${ctl[@]}" is-active --quiet "$unit" ||
+  die "La sonda se instaló, pero el servicio no está activo. Consulta ${ctl[*]} status $unit."
 printf '       %sSonda instalada.%s\n\n' "$accent" "$reset"
 row Estado "${ctl[*]} status $unit"
 row Detener "${ctl[*]} disable --now $unit"

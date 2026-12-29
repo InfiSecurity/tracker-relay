@@ -4,12 +4,20 @@ Linux client for [Minecraft Collaboration Tracker](https://tracker.mccollab.org/
 
 ## Before you install
 
-Use a regular user account on Ubuntu 22.04+ or Debian 11+ with Bash, curl and a working systemd user session. The installer supports x86-64 and ARM64. It copies a compatible Node.js 24 binary or downloads one from nodejs.org and checks its SHA-256.
+Use Ubuntu 22.04+ or Debian 11+ on x86-64 or ARM64 with Bash, curl and systemd. The same installer works in either SSH session. Use your regular account if available.
 
-- No sudo or inbound ports. The tracker and the servers you check will see your public IP. Check your provider's traffic policy first.
+| SSH account | Service | Program | History |
+| --- | --- | --- | --- |
+| Regular user | Your systemd user session | `~/.local/share/mccollab-standby` | `data/` in that directory |
+| Root | Unprivileged systemd dynamic user | `/opt/mccollab-standby` | `/var/lib/mccollab-standby` |
+
+Running the installer as root writes a system unit and stores its key under `/etc/mccollab-standby`. The service starts at boot. It uses [systemd credentials](https://manpages.debian.org/bullseye/systemd/systemd.exec.5.en.html#CREDENTIALS) and requires systemd 247 or newer. Renew with the same account to keep your queue.
+
+- The installer copies a compatible Node.js 24 binary or downloads one from nodejs.org and checks its SHA-256.
+- No inbound ports are needed. The tracker and the servers you check will see your public IP. Check your provider's traffic policy first.
 - You can inspect the destinations before confirming. The tracker can pause checks but cannot add targets to the list you accepted. DNS and Minecraft SRV records can change where a hostname points.
 - The relay has no auto-updater or remote shell. Updating it or adding a server requires running the installer again.
-- The user service requests a limit of 20% of one CPU and 256 MiB of memory. These limits depend on the controllers available to your systemd session.
+- The service requests a limit of 20% of one CPU and 256 MiB of memory. These limits depend on the controllers available to your systemd session.
 
 ## Check the installer
 
@@ -24,17 +32,17 @@ cmp dist/install.sh dist/tracker.sh
 
 Compare the printed SHA-256 with the one in your invitation. If the hashes or files differ, stop and check the version. The [installer](lib/probe-install.js) embeds the [client](scripts/standby.js), [status reader](lib/java-status.js) and [setup script](scripts/install-standby.sh) as plain text.
 
-The earlier installer (`b5b9c82e108b5a9ec6fcd5825197a803597de1012fe0d9c34f673e630dd9d667`) has the same JavaScript files but predates the CPU quota and the check on the temporary directory.
-
 After review, run `bash dist/install.sh` from a terminal. Paste your one-time code at the hidden prompt, review the server list and type `SI` to confirm. Keep the invitation and `probe.env` private.
 
 ## What gets stored
 
 Each round records the start time, server addresses and reported player counts. A missing reply stays missing. The relay sends these readings and the queue length over HTTPS. It discards player names, descriptions and icons.
 
-The service keeps confirmed readings in `~/.local/share/mccollab-standby/data/standby.sqlite` so they can be replayed after a restore. The archive grows over time. With 126 servers returning 10 KiB each, budget roughly 112 GB of incoming payload and 40 MiB of new history per 30 days, before network overhead.
+The service keeps confirmed readings in `standby.sqlite` in the history directory so they can be replayed after a restore. The archive grows over time. With 126 servers returning 10 KiB each, budget roughly 112 GB of incoming payload and 40 MiB of new history per 30 days, before network overhead.
 
 ## Manage the service
+
+Use the commands below for a regular account. For a root installation omit `--user` in every command.
 
 | Action | Command |
 | --- | --- |
@@ -43,8 +51,8 @@ The service keeps confirmed readings in `~/.local/share/mccollab-standby/data/st
 | Stop | `systemctl --user disable --now mccollab-standby` |
 | Resume | `systemctl --user enable --now mccollab-standby` |
 
-To keep user services running after logout, check `loginctl show-user "$USER" -p Linger`. Enabling linger affects the whole account.
+For user installations only, check `loginctl show-user "$USER" -p Linger`. Enabling linger affects the whole account.
 
-To uninstall, stop and disable the service, remove `~/.config/systemd/user/mccollab-standby.service` and run `systemctl --user daemon-reload`. Ask the tracker admin to revoke the key. The local directory and its history stay on disk.
+To uninstall, stop and disable the service. Remove `mccollab-standby.service` from `~/.config/systemd/user/` (regular user) or `/etc/systemd/system/` (root) and run `systemctl --user daemon-reload` or `systemctl daemon-reload` respectively. Ask the tracker admin to revoke the key. The program and history stay on disk.
 
 [MIT](LICENSE) · [Minetrack license](LICENSE.minetrack)

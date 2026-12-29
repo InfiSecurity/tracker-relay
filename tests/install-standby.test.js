@@ -15,13 +15,13 @@ const credential = 'b'.repeat(64)
 const servers = [{ ip: 'play.example.org', type: 'PC' }, { ip: '1.1.1.1', type: 'PC', port: 25572 }]
 
 // Run only the JSON handler in memory, without invoking Bash, curl, systemd or the probe.
-function setup (input, { legacy = false, previous, preview = { id, servers }, action = 'claim' } = {}) {
-  const app = legacy ? '/opt/probe' : '/home/user/probe'
-  const config = legacy ? '/etc/probe' : app
+function setup (input, { system = false, previous, preview = { id, servers }, action = 'claim' } = {}) {
+  const app = system ? '/opt/probe' : '/home/user/probe'
+  const config = system ? '/etc/probe' : app
   const files = new Map([['enrollment.json', JSON.stringify(input)], ['preview.json', JSON.stringify(preview)]])
   const modes = new Map()
   const messages = []
-  const uid = legacy ? 0 : 1000
+  const uid = system ? 0 : 1000
   if (previous) files.set(config + '/probe-id', previous + '\n')
   const fs = {
     constants: { COPYFILE_EXCL: 1 },
@@ -80,20 +80,39 @@ test('standby can drop targets at claim but cannot change them or switch identit
 })
 
 test('standby stores only the expected files and keeps the credential private', () => {
-  for (const options of [{}, { previous: id }, { legacy: true, previous: id }]) {
+  for (const options of [{}, { previous: id }, { system: true }, { system: true, previous: id }]) {
     const { files, modes, app, config, failed } = setup({ id, credential, servers }, options)
     assert.equal(failed, false)
     assert.equal(files.get(config + '/probe-id'), id + '\n')
     assert.equal(files.get(config + '/probe.env'), 'TRACKER_PROBE_KEY=' + credential + '\n')
     assert.equal(modes.get(config + '/probe.env'), 0o600)
     assert.deepEqual(JSON.parse(files.get(app + '/servers.json')), servers)
-    assert.equal(files.has('/unit'), !options.legacy)
+    const writeUnit = !options.system || !options.previous
+    assert.equal(files.has('/unit'), writeUnit)
+    if (writeUnit) assert.equal(modes.get('/unit'), options.system ? 0o644 : 0o600)
+    assert.equal(modes.get(app + '/node'), options.system ? 0o755 : 0o700)
+    assert.equal(modes.get(app + '/scripts/standby.js'), options.system ? 0o644 : 0o600)
+    if (options.system && !options.previous) {
+      assert.equal(modes.get(app + '/lib'), 0o755)
+      assert.equal(modes.get(app + '/scripts'), 0o755)
+    }
     assert.deepEqual([...files.keys()].filter(file => file.includes('sqlite')), [])
   }
 })
 
-test('standby rejects mismatched identities and new root installs without writing files', () => {
-  for (const options of [{ legacy: true }, { legacy: true, previous: 'c'.repeat(32) }, { previous: 'c'.repeat(32) }]) {
+test('a system install previews the roster before writing anything permanent', () => {
+  const { failed, modes } = setup(undefined, { system: true, action: 'preview' })
+  assert.equal(failed, false)
+  assert.deepEqual([...modes.keys()], ['targets', 'claim-header'])
+  assert.match(script, /^DynamicUser=yes$/m)
+  assert.match(script, /^User=mccollab-standby$/m)
+  assert.match(script, /^StateDirectory=mccollab-standby\nStateDirectoryMode=0700$/m)
+  assert.match(script, /^LoadCredential=probe.env:\/etc\/mccollab-standby\/probe.env$/m)
+  assert.ok(script.indexOf('install -d -m 0755') > script.indexOf('Escribe SI para instalar'))
+})
+
+test('standby rejects mismatched identities without writing files', () => {
+  for (const options of [{ system: true, previous: 'c'.repeat(32) }, { previous: 'c'.repeat(32) }]) {
     const { failed, modes } = setup({ id, credential, servers }, options)
     assert.equal(failed, true)
     assert.equal(modes.size, 0)
@@ -115,17 +134,28 @@ test('standby rejects malformed claims, private addresses and extra configuratio
   }
 })
 
-test('user service permissions allow SQLite WAL queues but deny writes to the app', t => {
-  const app = mkdtempSync(join(tmpdir(), 'standby sandbox-'))
-  t.after(() => rmSync(app, { recursive: true, force: true }))
-  for (const dir of ['scripts', 'lib', 'data']) mkdirSync(join(app, dir))
+for (const mode of ['user', 'system']) {
+  test(mode + ' service permissions allow SQLite WAL queues but deny writes to the app', t => checkPermissions(t, mode))
+}
+
+function checkPermissions (t, mode) {
+  const root = mkdtempSync(join(tmpdir(), 'standby sandbox-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const app = join(root, 'app')
+  const data = join(mode === 'system' ? root : app, 'data')
+  const credentials = mode === 'system' ? join(root, 'credentials') : app
+  for (const dir of [app, join(app, 'scripts'), join(app, 'lib'), data, credentials]) mkdirSync(dir, { recursive: true })
   for (const file of ['scripts/standby.js', 'lib/java-status.js']) {
     copyFileSync(join(__dirname, '..', file), join(app, file))
   }
-  writeFileSync(join(app, 'probe.env'), 'TRACKER_PROBE_KEY=' + credential + '\n')
+  writeFileSync(join(credentials, 'probe.env'), 'TRACKER_PROBE_KEY=' + credential + '\n')
   writeFileSync(join(app, 'servers.json'), JSON.stringify(servers))
-  const options = script.match(/^ExecStart=(.+)$/m)[1].split(' ').slice(1, -1)
-    .map(option => option.replace('%h/.local/share/mccollab-standby', app))
+  const command = mode === 'system' ? /^ExecStart=(\/opt\/.+)$/m : /^ExecStart=(%h\/.+)$/m
+  const options = script.match(command)[1].split(' ').slice(1, -1).map(option => option
+    .replace('%h/.local/share/mccollab-standby', app)
+    .replace('/opt/mccollab-standby', app)
+    .replace('/var/lib/mccollab-standby', data)
+    .replace(/\$\{CREDENTIALS_DIRECTORY\}/u, credentials))
   const check = `
     const { DatabaseSync } = require('node:sqlite')
     const { mkdirSync } = require('node:fs')
@@ -156,7 +186,7 @@ test('user service permissions allow SQLite WAL queues but deny writes to the ap
   const result = spawnSync(process.execPath, [...options, '-e', check], {
     cwd: app,
     encoding: 'utf8',
-    env: { PROBE_DATA_DIR: join(app, 'data') }
+    env: { PROBE_DATA_DIR: data }
   })
   assert.equal(result.status, 0, result.stderr)
-})
+}
