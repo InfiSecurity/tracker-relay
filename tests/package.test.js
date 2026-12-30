@@ -10,7 +10,7 @@ const source = file => readFileSync(join(__dirname, '..', file), 'utf8').replace
 test('the installer ships the client verbatim and the invitation checks the same bytes', () => {
   const script = installer()
   const files = [...script.matchAll(/cat > "([^"]+)" <<'MCC_PROBE_SOURCE'\n([\s\S]+?)\nMCC_PROBE_SOURCE\n/g)]
-  assert.deepEqual(files.map(match => match[1]), ['scripts/standby.js', 'lib/java-status.js'])
+  assert.deepEqual(files.map(match => match[1]), ['scripts/standby.js', 'lib/java-status.js', 'scripts/relay-menu.js'])
   for (const [, file, body] of files) assert.equal(body, source(file))
   assert.ok(script.endsWith(source('scripts/install-standby.sh')))
   assert.ok(command().includes('sha=' + digest(script)))

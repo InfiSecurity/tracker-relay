@@ -7,11 +7,14 @@ const { javaStatus } = require('../lib/java-status')
 const { mkdtempSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const path = require('node:path')
-const { settings, reader, Standby } = require('../scripts/standby')
+const { settings, reader, Standby, validRoster } = require('../scripts/standby')
 
 const key = '89ABCDef'.repeat(8)
 const config = origin => settings({ TRACKER_PROBE_KEY: key, TRACKER_ORIGIN: origin })
 const targets = [{ ip: 'a.test', type: 'PC' }, { ip: 'b.test', type: 'PC', port: 25667 }]
+const automatic = { autoTargets: true, servers: targets }
+const added = { ip: 'c.test', type: 'PE' }
+const update = servers => at => Response.json({ now: at, last: at, autoTargets: true, servers })
 const now = Date.parse('2026-12-29T01:00:00Z')
 const online = (at, servers = targets, age = 0) => Response.json({ now: at, last: age === null ? null : at - age, servers })
 const offline = () => new Response(null, { status: 502 })
@@ -30,6 +33,7 @@ function fixture (t, options = {}) {
   t.after(() => { if (db.isOpen) db.close() })
   const probe = new Standby({
     ...config(),
+    key: options.key || key,
     db,
     servers: options.servers || targets,
     now: () => state.at,
@@ -181,6 +185,81 @@ test('healthy and idle trackers are both sampled, using only matching local targ
   assert.equal(rounds().length, 3)
 })
 
+test('only an opted-in installation and an authorized heartbeat can extend the roster', async t => {
+  const fixed = fixture(t)
+  const roster = [targets[1], { ...targets[0], type: 'PE' }, added]
+  fixed.state.get = update(roster)
+  await fixed.run()
+  assert.deepEqual(fixed.seen, [targets[1]])
+
+  const { state, run, seen, calls, rounds } = fixture(t, { servers: automatic })
+  state.get = at => online(at, roster)
+  state.post = offline
+  await run()
+  assert.deepEqual(seen, [targets[1]])
+  state.get = update(roster)
+  await run()
+  assert.deepEqual(seen.slice(1), [{ ...roster[1], port: 19132 }, targets[1], { ...added, port: 19132 }])
+  state.get = update([added])
+  state.post = () => Response.json({ ok: true })
+  await run()
+  assert.deepEqual(JSON.parse(calls.at(-1).body).rounds.map(row => row.readings), [
+    [['b.test', 10]], [['a.test', 10], ['b.test', 10], ['c.test', 10]], [['c.test', 10]]
+  ])
+  state.get = at => online(at, roster)
+  await run()
+  assert.deepEqual(rounds().at(-1).readings, [['b.test', 10]])
+})
+
+test('invalid automatic updates leave the last good list intact and an empty roster suspends sampling', async t => {
+  const { state, run, seen, rounds } = fixture(t, { servers: automatic })
+  const invalid = [
+    null, {}, { ...added, type: 'UDP' }, { ...added, script: 'update' },
+    ...[null, -1, 0, '25565', 1.5, 65536].map(port => ({ ...added, port })),
+    ...['', 'a', 'a..test', 'bad-.test', 'localhost', 'srv.local', 'srv.home.arpa', 'srv.internal',
+      '127.0.0.1', '::1', '10.0.0.1', '192.168.10.2', 'a.test:80', 'https://a.test'].map(ip => ({ ...added, ip }))
+  ]
+  for (const entry of invalid) assert.equal(validRoster([entry]), false, JSON.stringify(entry))
+  assert.equal(validRoster([added, { ...added, ip: 'C.test' }]), false)
+  assert.equal(validRoster(['2606:4700:4700::1111', '2606:4700:4700:0:0:0:0:1111'].map(ip => ({ ip, type: 'PC' }))), false)
+  assert.equal(validRoster(Array.from({ length: 251 }, (_, i) => ({ ...added, ip: i + '.test' }))), false)
+  state.get = update([added, { ...added, ip: '127.0.0.1' }])
+  await run()
+  assert.deepEqual(seen, [])
+  state.get = update([added])
+  await run()
+  state.get = update([targets[0], { ...added, command: 'update' }])
+  await run()
+  state.get = update([])
+  await run()
+  state.get = offline
+  await run()
+  assert.deepEqual(seen.map(s => s.ip), ['c.test', 'c.test'])
+  assert.equal(rounds().length, 2)
+})
+
+test('offline automatic targets are bound to their installation mode and key across restarts', async t => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'standby-auto-'))
+  const file = path.join(directory, 'standby.sqlite')
+  const first = fixture(t, { file, servers: automatic })
+  first.state.get = update([added])
+  first.state.post = offline
+  await first.run()
+  await first.probe.stop()
+  for (const options of [{ servers: [added] }, { servers: automatic, key: 'a'.repeat(64) }, { servers: automatic }]) {
+    const { state, run, seen, probe, rounds } = fixture(t, { file, ...options })
+    state.get = offline
+    state.at += 30000
+    await run()
+    const authorized = options.servers === automatic && !options.key
+    assert.deepEqual(seen.map(s => s.ip), authorized ? ['c.test'] : [])
+    assert.equal(rounds().length, authorized ? 2 : 1)
+    assert.ok(rounds().every(row => row.confirmed === null))
+    await probe.stop()
+  }
+  rmSync(directory, { recursive: true, force: true })
+})
+
 test('fresh install requires activation and failed or invalid readings never enter a round', async t => {
   const { state, run, rounds, logs, seen } = fixture(t)
   state.get = offline
@@ -200,6 +279,66 @@ test('fresh install requires activation and failed or invalid readings never ent
   await run()
   assert.deepEqual(rounds(), [{ at: now + 60000, confirmed: null, readings: [['a.test', 45]] }])
   assert.ok(logs.every(entry => !entry.includes(key)))
+})
+
+function scheduled (t) {
+  t.mock.method(global, 'setTimeout', (run, after) => ({ run, after }))
+  const relay = fixture(t, { wait: async ms => { relay.state.at += ms } })
+  const { probe, state } = relay
+  state.at += 13567
+  probe.schedule()
+  const advance = async (late = 0) => {
+    const timer = probe.timer
+    state.at += timer.after + late
+    await timer.run()
+  }
+  return { ...relay, advance }
+}
+
+test('scheduled heartbeats absorb variable latency and keep the UTC phase offline', async t => {
+  const { probe, state, rounds, advance, calls } = scheduled(t)
+  const phase = probe.phase
+  assert.ok(phase >= 100 && phase <= 500)
+  assert.equal(phase, fixture(t).probe.phase)
+  const skew = 260
+  for (const latency of [400, 40, 1000]) {
+    state.get = at => {
+      state.at += latency
+      return online(at + skew + latency / 2)
+    }
+    await advance()
+  }
+  state.get = offline
+  await advance()
+  assert.deepEqual(rounds().map(row => row.at), [1, 2, 3, 4].map(i => now + i * 30000 + phase - skew))
+  assert.ok(Number(calls[0].headers['X-Probe-Time']) < rounds()[0].at)
+  assert.equal(rounds()[3].confirmed, null)
+  state.get = at => online(at + 10001)
+  await advance()
+  assert.equal(probe.issue, 'CLOCK')
+  assert.equal(rounds().length, 4)
+})
+
+test('an overrun or suspended machine skips missed slots without catch-up traffic', async t => {
+  const { probe, state, rounds, advance, calls } = scheduled(t)
+  state.get = at => online(at, [targets[0]])
+  state.read = () => {
+    state.at += 42000
+    return 17
+  }
+  await advance()
+  assert.equal(calls.length, 1)
+  assert.ok(probe.timer.after > 0)
+  state.read = () => 10
+  await advance()
+  assert.deepEqual(rounds().map(r => r.at), [now + 30000 + probe.phase, now + 90000 + probe.phase])
+  assert.ok(rounds().every(row => row.confirmed))
+  const before = calls.length
+  await advance(120000)
+  assert.equal(calls.length, before)
+  await advance()
+  assert.equal(rounds().length, 3)
+  assert.equal(rounds().at(-1).at % 30000, probe.phase)
 })
 
 test('pacing and repeated failures only slow down the affected destination, successful zero resets it', async t => {

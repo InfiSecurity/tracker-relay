@@ -1,6 +1,6 @@
 # Tracker Relay
 
-Linux client for [Minecraft Collaboration Tracker](https://tracker.mccollab.org/). It checks Minecraft Java player counts every 30 seconds. If the tracker goes offline, the relay keeps measuring and sends the backlog when it reconnects.
+Linux client for [Minecraft Collaboration Tracker](https://tracker.mccollab.org/). It checks player counts every 30 seconds. If the tracker goes offline, the relay keeps measuring and sends the backlog when it reconnects.
 
 ## Before you install
 
@@ -15,8 +15,9 @@ Running the installer as root writes a system unit and stores its key under `/et
 
 - The installer copies a compatible Node.js 24 binary or downloads one from nodejs.org and checks its SHA-256.
 - No inbound ports are needed. The tracker and the servers you check will see your public IP. Check your provider's traffic policy first.
-- You can inspect the destinations before confirming. The tracker can pause checks but cannot add targets to the list you accepted. DNS and Minecraft SRV records can change where a hostname points.
-- The relay has no auto-updater or remote shell. Updating it or adding a server requires running the installer again.
+- The installer lets you inspect the server list before you commit. DNS and Minecraft SRV records can change where a hostname points.
+- Invited relays start with a fixed list. You can opt in to future public servers. On your own machine, sync is on by default and includes the full tracker list.
+- Sync only changes the server list. Installing a new version of the relay or changing your choice requires running the installer again.
 - The service requests a limit of 20% of one CPU and 256 MiB of memory. These limits depend on the controllers available to your systemd session.
 
 ## Check the installer
@@ -30,13 +31,15 @@ curl -qfsS --proto '=https' https://tracker.mccollab.org/sondas/instalar.sh -o d
 cmp dist/install.sh dist/tracker.sh
 ```
 
-Compare the printed SHA-256 with the one in your invitation. If the hashes or files differ, stop and check the version. The [installer](lib/probe-install.js) embeds the [client](scripts/standby.js), [status reader](lib/java-status.js) and [setup script](scripts/install-standby.sh) as plain text.
+Compare the printed SHA-256 with the one in your invitation. If the hashes or files differ, stop and check the version. The [installer](lib/probe-install.js) embeds the [client](scripts/standby.js), [status reader](lib/java-status.js), [menu](scripts/relay-menu.js) and [setup script](scripts/install-standby.sh) as plain text.
 
-After review, run `bash dist/install.sh` from a terminal. Paste your one-time code at the hidden prompt, review the server list and type `SI` to confirm. Keep the invitation and `probe.env` private.
+Run `bash dist/install.sh` in an interactive terminal. Paste your one-time code and press Enter. Use the arrow keys to browse, Space to toggle sync and Esc to go back. The final screen starts on **Volver**. Select **Instalar e iniciar** or **Renovar y reiniciar** and press Enter to confirm. Keep the invitation and `probe.env` private.
 
 ## What gets stored
 
-Each round records the start time, server addresses and reported player counts. A missing reply stays missing. The relay sends these readings and the queue length over HTTPS. It discards player names, descriptions and icons.
+Rounds start near seconds 00 and 30 of each minute. Each relay uses a small offset and checks servers in hostname order to spread out requests. The timestamp is the actual start of the round. Individual servers can reply several seconds later.
+
+The relay sends the timestamp, server addresses, reported counts and queue length over HTTPS. A missing reply stays missing. It discards player names, descriptions and icons.
 
 The regular check-in includes the machine's time and, if needed, a short status code for the tracker admin. The relay reports clock drift, an empty target list, local storage errors and repeated failures to read or upload. On a clean shutdown it tries to send one stop notice. System logs stay on the machine.
 

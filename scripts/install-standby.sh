@@ -8,30 +8,41 @@ ulimit -c 0
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 
 accent=''
+bold=''
+success=''
+warning=''
 reset=''
 if [[ -t 1 && -t 2 && ! -v NO_COLOR ]]; then
   case ${TERM:-} in
     xterm*|screen*|tmux*|rxvt*|alacritty*|foot*|linux|ansi)
       accent=$'\033[1;36m'
+      success=$'\033[1;32m'
+      warning=$'\033[1;31m'
+      if [[ $TERM == *256color* ]]; then
+        accent=$'\033[1;38;5;81m'
+        success=$'\033[1;38;5;79m'
+        warning=$'\033[1;38;5;210m'
+      fi
+      bold=$'\033[1m'
       reset=$'\033[0m'
       ;;
   esac
 fi
 
-stage() { printf '\n  %s%s/3%s  %s\n' "$accent" "$1" "$reset" "$2"; }
+stage() { printf '  %s›%s  %s\n' "$accent" "$reset" "$1"; }
 row() { printf '       %-12s  %s\n' "$1" "$2"; }
-die() { printf '  Error  %s\n' "$1" >&2; exit 1; }
+die() { printf '  %sError%s  %s\n' "$warning" "$reset" "$1" >&2; exit 1; }
 
 # Keep activation files out of the checkout.
 [[ ${work:-} == /tmp/mccollab-probe.???????? && $PWD == "$work" && -O $work && ! -L $work ]] ||
   die 'Usa el instalador completo. Este archivo solo es una parte del paquete.'
 
-printf '\n  %sMinecraft Collaboration Tracker%s  /  Sonda de medición\n' "$accent" "$reset"
-stage 1 'Preparación'
+printf '\n  %sTracker Relay%s   Minecraft Collaboration\n\n' "$bold" "$reset"
+stage 'Comprobando el equipo…'
 
 service=mccollab-standby
 unit=$service.service
-for file in scripts/standby.js lib/java-status.js; do
+for file in scripts/standby.js lib/java-status.js scripts/relay-menu.js; do
   [[ -f $file && ! -L $file ]] || die "Falta $file en el paquete."
 done
 for tool in systemctl curl flock stat sha256sum tar gzip getent; do
@@ -135,6 +146,12 @@ if [[ -z $node ]]; then
 fi
 env -i PATH="$PATH" "$node" --check scripts/standby.js
 env -i PATH="$PATH" "$node" --check lib/java-status.js
+env -i PATH="$PATH" "$node" --check scripts/relay-menu.js
+row Sistema "Linux $(uname -m)  ·  systemd  ·  Node.js 24"
+action=install
+if [[ -f $config/probe-id ]]; then
+  action=renew
+fi
 
 write_unit() {
   cat <<'UNIT'
@@ -203,9 +220,9 @@ cat > configure.cjs <<'NODE'
 const fs = require('node:fs')
 const { join } = require('node:path')
 const { isIP } = require('node:net')
-const { publicIP } = require('./scripts/standby.js')
+const { validRoster } = require('./scripts/standby.js')
 const { randomUUID } = require('node:crypto')
-const [, , app, config, unit, action] = process.argv
+const [, , app, config, unit, action, roster = 'fixed'] = process.argv
 const system = process.getuid() === 0
 const identity = join(config, 'probe-id')
 const regular = system ? 0o644 : 0o600
@@ -215,24 +232,15 @@ function fields (object, keys) {
     Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key))
 }
 
-function validServer (server) {
-  if (!fields(server, ['ip', 'type']) && !fields(server, ['ip', 'type', 'port'])) return false
-  const { ip, type, port } = server
-  if (typeof ip !== 'string' || ip.length > 253 || !['PC', 'PE'].includes(type)) return false
-  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) return false
-  if (isIP(ip)) return publicIP(ip, type === 'PE')
-  return /\.[a-z][a-z0-9-]*$/i.test(ip) && !/\.(localhost|local|internal|home\.arpa)$/i.test(ip) &&
-    ip.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
-}
-
 function validate (data, claim) {
   const keys = claim ? ['id', 'credential', 'servers'] : ['id', 'servers']
+  if (data?.autoTargets === true) keys.push('autoTargets')
+  if (!claim && data?.autoTargets === true && data.invited === true) keys.push('invited')
   if (!fields(data, keys)) throw new Error()
   const { id, credential, servers } = data
   if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id) ||
       (claim && (typeof credential !== 'string' || !/^[0-9a-f]{64}$/.test(credential))) ||
-      !Array.isArray(servers) || !servers.length || servers.length > 250 ||
-      !servers.every(validServer) || new Set(servers.map(s => s.ip.toLowerCase())).size !== servers.length) throw new Error()
+      !validRoster(servers)) throw new Error()
 }
 
 function destination ({ ip, port, type }) {
@@ -268,11 +276,15 @@ function configure () {
     const options = { flag: 'wx', mode: 0o600 }
     fs.writeFileSync('targets', [...allowed].sort().join('\n') + '\n', options)
     fs.writeFileSync('claim-header', 'X-Probe-Id: ' + id + '\n', options)
+    if (preview.autoTargets) fs.writeFileSync('allow-auto', preview.invited ? 'public' : 'auto', options)
     return
   }
-  if (action !== 'claim') throw new Error()
+  if (action !== 'claim' || !['fixed', 'auto', 'public'].includes(roster)) throw new Error()
   const data = JSON.parse(fs.readFileSync('enrollment.json', 'utf8'))
   validate(data, true)
+  const auto = roster !== 'fixed'
+  if (auto && (!preview.autoTargets || roster !== (preview.invited ? 'public' : 'auto'))) throw new Error()
+  if (auto !== !!data.autoTargets) throw new Error()
   const { credential, servers } = data
   if (data.id !== id || !servers.every(s => allowed.has(destination(s)))) throw mismatch
   if (!current) fs.writeFileSync(identity, id + '\n', { flag: 'wx', mode: 0o600, flush: true })
@@ -286,7 +298,8 @@ function configure () {
   const binary = join(app, 'node')
   if (process.execPath !== binary) replace(binary, system ? 0o755 : 0o700, null, process.execPath)
   for (const file of ['scripts/standby.js', 'lib/java-status.js']) replace(join(app, file), regular, null, file)
-  replace(join(app, 'servers.json'), regular, JSON.stringify(servers) + '\n')
+  const targets = auto ? { autoTargets: true, servers } : servers
+  replace(join(app, 'servers.json'), regular, JSON.stringify(targets) + '\n')
   // Preserve the existing system unit and its state directory on renewal.
   if (!system || !current) replace(unit, regular, null, 'mccollab-standby.service')
   replace(join(config, 'probe.env'), 0o600, 'TRACKER_PROBE_KEY=' + credential + '\n')
@@ -301,7 +314,7 @@ try {
 NODE
 
 configure() {
-  env -i PATH="$PATH" "$node" --no-warnings configure.cjs "$app" "$config" "$unitDir/$unit" "$1"
+  env -i PATH="$PATH" "$node" --no-warnings configure.cjs "$app" "$config" "$unitDir/$unit" "$@"
 }
 
 post() {
@@ -309,6 +322,22 @@ post() {
   shift
   printf '%s' "$token" | curl -qfsS --proto '=https' --max-time 30 --max-filesize 131072 \
     --data-binary @- "$@" https://tracker.mccollab.org/api/standby/install -o "$output"
+}
+
+prompt() {
+  local answer status
+  local options=("PATH=$PATH" "TERM=${TERM:-xterm}")
+  if [[ -v NO_COLOR ]]; then options+=('NO_COLOR=1'); fi
+  if answer=$(env -i "${options[@]}" "$node" --no-warnings scripts/relay-menu.js "$2" "$app" "$state" "$action" </dev/tty 2>/dev/tty); then
+    printf -v "$1" '%s' "$answer"
+  else
+    status=$?
+    if (( status == 2 )); then
+      printf '\n  Instalación cancelada. El código sigue disponible hasta que caduque.\n\n'
+      exit 0
+    fi
+    die 'No se pudo abrir el menú. Usa una sesión SSH con terminal interactiva.'
+  fi
 }
 
 headers=()
@@ -320,52 +349,25 @@ if [[ -f $config/probe-id ]]; then
   headers=(-H @previous-header)
 fi
 unset token
-IFS= read -rsp '       Código de instalación (oculto)  ' token </dev/tty || die 'Se necesita una terminal interactiva.'
-printf '\n' >&2
-token=${token,,}
-[[ $token =~ ^[0-9a-f]{32}$ ]] || die 'El código debe tener 32 caracteres hexadecimales.'
-post preview.json -H 'X-Probe-Preview: 1' "${headers[@]}" ||
+prompt token code
+[[ $token =~ ^[0-9a-f]{32}$ ]] || die 'Código de instalación no válido.'
+stage 'Comprobando la invitación…'
+post preview.json -H 'X-Probe-Preview: 1' -H 'X-Probe-Roster: v2' "${headers[@]}" ||
   die 'No se pudo consultar la invitación. Comprueba el código, la sonda y la conexión.'
 configure preview
+prompt roster review
+case $roster in
+  auto|public)
+    [[ -f allow-auto && $(<allow-auto) == "$roster" ]] || die 'La lista elegida no coincide con la invitación.'
+    printf 'X-Probe-Roster: %s\n' "$roster" >> claim-header
+    if [[ $roster == public ]]; then row Lista 'Automática · solo públicos'; else row Lista 'Automática'; fi
+    ;;
+  fixed) row Lista 'Fija' ;;
+  *) die 'No se confirmó la instalación.' ;;
+esac
+row Servidores "$(wc -l < targets)  ·  cada 30 s"
+stage 'Activando el servicio…'
 
-{
-  stage 2 'Alcance de la sonda'
-  row Destinos "$(wc -l < targets)"
-  row Frecuencia '2 rondas por minuto'
-  row Datos 'Recuentos, hora de la máquina y estado de la sonda. No se envían logs.'
-  row Archivo "$state"
-  if (( EUID == 0 )); then
-    row Servicio 'De sistema, sin privilegios. Arranca al encender la máquina.'
-    row Programa "$app"
-    row Clave "$config/probe.env"
-  else
-    row Servicio 'De usuario'
-  fi
-
-  printf '\n       %s\n' 'El histórico local se conserva sin caducidad, incluso al parar la sonda.'
-  printf '       %s\n' 'El tracker y los destinos verán tu IP pública.' \
-    'Los pings pueden causar bloqueos de IP. Revisa las normas de tu hosting.'
-
-  printf '\n'
-  IFS= read -rp '       ¿Ver la lista de destinos? [s/N] ' inspect || exit 1
-  case $inspect in
-    s|S|si|sí|Sí|SI|SÍ)
-      printf '\n       %3s  %s  %s\n' '#' 'Tipo' 'Dirección y puerto'
-      index=0
-      while read -r address kind; do
-        printf '       %3d  %-4s  %s\n' "$((++index))" "${kind:1:2}" "$address"
-      done < targets
-      printf '\n'
-      ;;
-  esac
-  IFS= read -rp '       Escribe SI para instalar y arrancar la sonda  ' answer || answer=
-  case $answer in
-    SI|SÍ|si|sí|Si|Sí) ;;
-    *) printf '       Instalación cancelada. El código no se ha consumido.\n'; exit 0 ;;
-  esac
-} </dev/tty >/dev/tty
-
-stage 3 'Activación'
 if (( EUID == 0 )); then
   if [[ ! -f previous-header ]]; then
     install -d -m 0755 "$app"
@@ -379,7 +381,7 @@ flock -n 9 || die 'Ya hay una instalación en curso.'
 if [[ -f $config/probe-id && ! -f previous-header ]]; then die 'Se ha instalado otra sonda en este equipo. Vuelve a comprobar su identidad.'; fi
 post enrollment.json -H @claim-header || die 'No se pudo canjear el código. Comprueba su vigencia y la conexión.'
 unset token
-configure claim || die 'Solicita una invitación nueva antes de volver a intentarlo.'
+configure claim "$roster" || die 'Solicita una invitación nueva antes de volver a intentarlo.'
 
 if (( EUID != 0 )) || [[ ! -f previous-header ]]; then
   "${ctl[@]}" daemon-reload
@@ -389,7 +391,7 @@ fi
 sleep 1
 "${ctl[@]}" is-active --quiet "$unit" ||
   die "La sonda se instaló, pero el servicio no está activo. Consulta ${ctl[*]} status $unit."
-printf '       %sSonda instalada.%s\n\n' "$accent" "$reset"
+printf '\n  %sServicio activo%s  ·  Primera ronda en unos 30 s\n\n' "$success" "$reset"
 row Estado "${ctl[*]} status $unit"
 row Detener "${ctl[*]} disable --now $unit"
 row Reactivar "${ctl[*]} enable --now $unit"

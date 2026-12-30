@@ -1,4 +1,5 @@
 const { DatabaseSync } = require('node:sqlite')
+const { createHash } = require('node:crypto')
 const { setTimeout: delay } = require('node:timers/promises')
 const { Resolver } = require('node:dns')
 const { lookup: resolveAddress } = require('node:dns/promises')
@@ -9,6 +10,7 @@ const path = require('node:path')
 const { javaStatus } = require('../lib/java-status')
 
 const interval = 30000
+const heartbeatLead = 1600
 const limit = 250
 const concurrency = 32
 
@@ -32,7 +34,12 @@ function target ({ ip, type, port }) {
   return { ip, type, port: port ?? (type === 'PE' ? 19132 : 25565) }
 }
 
-// The remote roster can narrow the local allowlist, never supply a connection target.
+// Keep the same pacing order on probes installed from different snapshots.
+function byHost (a, b) {
+  return a.ip < b.ip ? -1 : a.ip > b.ip ? 1 : 0
+}
+
+// Fixed probes only accept the intersection, including protocol and port.
 function select (local, roster) {
   const allowed = new Map(local.map(server => [server.ip, target(server)]))
   const selected = new Set()
@@ -76,6 +83,34 @@ function publicIP (address, ipv4Only) {
     globalV6.check(address, 'ipv6') && !restricted.check(address, 'ipv6')
 }
 
+function validHost (ip, ipv4Only) {
+  if (typeof ip !== 'string' || ip.length > 253) return false
+  if (isIP(ip)) return publicIP(ip, ipv4Only)
+  return /\.[a-z][a-z0-9-]*$/i.test(ip) && !/\.(localhost|local|internal|lan|home|arpa)$/i.test(ip) &&
+    ip.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
+}
+
+function validPort (port) {
+  return Number.isInteger(port) && port > 0 && port <= 65535
+}
+
+function validRoster (servers) {
+  if (!Array.isArray(servers) || !servers.length || servers.length > limit) return false
+  const seen = new Set()
+  for (const server of servers) {
+    if (!server || typeof server !== 'object' || Array.isArray(server) ||
+        !Object.hasOwn(server, 'ip') || !Object.hasOwn(server, 'type') ||
+        Object.keys(server).length !== (Object.hasOwn(server, 'port') ? 3 : 2)) return false
+    const { ip, type, port } = server
+    if ((type !== 'PC' && type !== 'PE') || !validHost(ip, type === 'PE') ||
+        (Object.hasOwn(server, 'port') && !validPort(port))) return false
+    const name = isIP(ip) === 6 ? new URL('http://[' + ip + ']').hostname : ip.toLowerCase()
+    if (seen.has(name)) return false
+    seen.add(name)
+  }
+  return true
+}
+
 async function destinationIP (host, ipv4Only, lookup) {
   if (isIP(host)) return publicIP(host, ipv4Only) ? host : null
   let timer
@@ -95,7 +130,10 @@ function reader ({ lookup = resolveSrv, addresses = resolveAddress, status = jav
     return new Promise(resolve => {
       lookup('_minecraft._tcp.' + ip, (error, records) => {
         if (error || !records?.length) {
-          if (!error || ['ENODATA', 'ENOTFOUND'].includes(error.code)) skip.set(ip, Date.now() + 3600000)
+          if (!error || ['ENODATA', 'ENOTFOUND'].includes(error.code)) {
+            if (skip.size >= limit) skip.delete(skip.keys().next().value)
+            skip.set(ip, Date.now() + 3600000)
+          }
           return resolve()
         }
         resolve(records.sort((a, b) => a.priority - b.priority)[0])
@@ -104,10 +142,11 @@ function reader ({ lookup = resolveSrv, addresses = resolveAddress, status = jav
   }
   return async (server, timeout = 8000) => {
     const { ip, type, port } = server
+    if (!validHost(ip, type === 'PE') || !validPort(port)) return null
     const started = Date.now()
     const srv = type === 'PC' && await destination(server)
-    if (srv && (!srv.name || srv.name === '.' || !Number.isInteger(srv.port) || srv.port < 1 || srv.port > 65535)) return null
-    const host = srv?.name || ip
+    const host = srv ? srv.name?.replace(/\.$/, '') : ip
+    if (srv && (!validHost(host) || !validPort(srv.port))) return null
     const address = await destinationIP(host, type === 'PE', addresses)
     if (!address) return null
     return new Promise(resolve => {
@@ -151,8 +190,15 @@ class Standby {
     this.wait = wait
     this.failures = new Map()
     this.log = log
-    if (!servers.length || servers.length > limit) throw new Error('Invalid local roster')
-    this.local = servers
+    this.autoTargets = !Array.isArray(servers) && servers?.autoTargets === true
+    this.local = this.autoTargets ? servers.servers : servers
+    if (this.autoTargets ? !validRoster(this.local) : !Array.isArray(this.local) || !this.local.length || this.local.length > limit) {
+      throw new Error('Invalid local roster')
+    }
+    const fingerprint = createHash('sha256').update(key).digest('hex')
+    this.cacheOrigin = endpoint + (this.autoTargets ? '#auto-' : '#fixed-') + fingerprint
+    this.phase = 100 + parseInt(fingerprint.slice(0, 4), 16) % 401
+    this.offset = 0
     this.resume = 0
     db.exec(`PRAGMA busy_timeout = 3000;
       PRAGMA journal_mode = WAL;
@@ -164,8 +210,14 @@ class Standby {
     if (!db.prepare('PRAGMA table_info(rounds)').all().some(col => col.name === 'rosterId')) {
       db.exec('ALTER TABLE rounds ADD COLUMN rosterId INTEGER REFERENCES lists(id)')
     }
-    this.cache = db.prepare('SELECT body FROM roster WHERE id = 1 AND origin = ?').get(endpoint)?.body
-    this.servers = this.cache ? select(servers, JSON.parse(this.cache)) : []
+    this.cache = db.prepare('SELECT body FROM roster WHERE id = 1 AND origin = ?').get(this.cacheOrigin)?.body
+    this.servers = []
+    if (this.cache) {
+      let cached
+      try { cached = JSON.parse(this.cache) } catch {}
+      if (validRoster(cached)) this.servers = (this.autoTargets ? cached : select(this.local, cached)).sort(byHost)
+      else this.cache = null
+    }
     this.addList = db.prepare('INSERT OR IGNORE INTO lists(ips) VALUES (?)')
     this.listId = db.prepare('SELECT id FROM lists WHERE ips=?')
     this.save = db.prepare('INSERT OR IGNORE INTO rounds (at, readings, rosterId) VALUES (?, ?, ?)')
@@ -194,11 +246,12 @@ class Standby {
     this.cache = null
     this.activated = false
     this.servers = []
+    this.failures.clear()
     this.diagnose(issue)
     this.state(reason)
   }
 
-  async api (batch, timeout = 1600) {
+  async api (batch, timeout = heartbeatLead) {
     try {
       const headers = { ...this.headers }
       if (batch) {
@@ -296,37 +349,52 @@ class Standby {
     return pending
   }
 
-  async check () {
-    const deadline = this.now() + interval - 1000
-    const checking = this.now() >= this.resume
+  async check (planned) {
+    const started = this.now()
+    const deadline = started + interval - 1000
+    const checking = started >= this.resume
     const status = checking ? await this.api() : null
+    const received = this.now()
     if (this.stopped || this.revoked) return
+    const automatic = this.autoTargets && status?.autoTargets === true
     const online = Array.isArray(status?.servers) && Number.isSafeInteger(status.now) &&
-      (status.last === null || Number.isSafeInteger(status.last))
+      (status.last === null || Number.isSafeInteger(status.last)) &&
+      (!automatic || !status.servers.length || validRoster(status.servers))
     if (online) {
-      if (Math.abs(status.now - this.now()) > 10000) {
+      if (Math.abs(status.now - received) > 10000) {
         return this.suspend('Clock mismatch over 10s. Synchronize the host clock.', 'CLOCK')
       }
+      // Only adjust scheduling. Stored timestamps always reflect the actual local reading.
+      const offset = status.now - Math.round((started + received) / 2)
+      this.offset = Math.abs(offset) <= 1000 ? offset : 0
       // A receiver restored from backup may have lost its latest acknowledgements.
       if (status.acceptedThrough === null || Number.isSafeInteger(status.acceptedThrough)) {
         this.replay.run(status.acceptedThrough ?? 0)
       }
-      const active = select(this.local, status.servers)
+      const active = (automatic ? status.servers.map(target) : select(this.local, status.servers)).sort(byHost)
       if (!active.length) return this.suspend('No authorized servers in the local roster', 'NO_TARGETS')
       const body = JSON.stringify(active)
       if (this.cache !== body) {
-        this.remember.run(this.endpoint, body)
+        this.remember.run(this.cacheOrigin, body)
+        const kept = new Set(select(this.servers, active).map(server => server.ip))
+        for (const ip of this.failures.keys()) if (!kept.has(ip)) this.failures.delete(ip)
         this.cache = body
         this.servers = active
       }
       if (!this.activated) {
         this.activated = true
-        this.log('Standby activated for ' + active.length + '/' + this.local.length + ' local servers')
+        this.log('Standby activated for ' + active.length + (automatic ? ' servers (automatic)' : '/' + this.local.length + ' local servers'))
       }
     } else if (checking) this.diagnose('TRACKER')
     if (!this.servers.length) {
       if (!this.resume) this.state('Waiting for initial tracker validation')
       return
+    }
+    if (planned != null) {
+      const remaining = planned - this.offset - this.now()
+      if (remaining > heartbeatLead + 2000) return
+      if (remaining > 0) await this.wait(remaining)
+      if (this.stopped || Math.abs(planned - this.offset - this.now()) > 1000) return
     }
     const count = await this.sample()
     if (this.stopped) return
@@ -337,17 +405,30 @@ class Standby {
     else this.state(pending === 0 ? 'Recording and uploading every 30s' : 'Recording locally; upload pending')
   }
 
-  tick () {
+  tick (planned) {
     if (this.stopped || this.revoked) return
-    this.running ??= this.check().catch(error => {
+    this.running ??= this.check(planned).catch(error => {
       if (error.code?.startsWith('ERR_SQLITE') || error instanceof SyntaxError) this.diagnose('STORAGE')
       throw error
     }).finally(() => { this.running = null })
     return this.running
   }
 
+  schedule () {
+    if (this.stopped || this.revoked) return
+    const now = this.now() + this.offset
+    const planned = Math.ceil((now + heartbeatLead - this.phase) / interval) * interval + this.phase
+    this.timer = setTimeout(async () => {
+      if (Math.abs(this.now() + this.offset - (planned - heartbeatLead)) <= heartbeatLead) {
+        try { await this.tick(planned) } catch { this.state('Standby storage error') }
+      }
+      this.schedule()
+    }, planned - heartbeatLead - now)
+  }
+
   async stop () {
     this.stopped = true
+    clearTimeout(this.timer)
     try {
       await this.running
       if (this.activated && !this.revoked && this.now() >= this.resume) {
@@ -363,16 +444,13 @@ function main () {
   mkdirSync(config.directory, { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(path.join(config.directory, 'standby.sqlite'))
   const probe = new Standby({ ...config, servers, db })
-  const run = () => probe.tick()?.catch(() => probe.state('Standby storage error'))
-  const timer = setInterval(run, interval)
   const stop = () => {
     if (probe.stopped) return
-    clearInterval(timer)
     probe.stop().catch(() => { process.exitCode = 1 })
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
-  run()
+  probe.schedule()
 }
 
 if (require.main === module) {
@@ -384,4 +462,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { settings, reader, Standby, publicIP }
+module.exports = { settings, reader, Standby, publicIP, validRoster }
